@@ -2848,7 +2848,12 @@ bool ImGui::DragScalar(const char* label, ImGuiDataType data_type, void* p_data,
         LogSetNextTextDecoration("{", "}");
     if (is_mixed)
         PushStyleColor(ImGuiCol_Text, g.Style.Colors[ImGuiCol_TextMixedValue]);
-    RenderTextClipped(frame_bb.Min, frame_bb.Max, value_buf, value_buf_end, NULL, ImVec2(0.5f, 0.5f));
+    // When a color marker occupies the left edge, center the value in the remaining dark area so
+    // the marker can never sit under the digits.
+    ImRect text_bb = frame_bb;
+    if (color_marker != 0 && style.ColorMarkerSize > 0.0f)
+        text_bb.Min.x = ImMin(text_bb.Min.x + style.ColorMarkerSize, text_bb.Max.x);
+    RenderTextClipped(text_bb.Min, text_bb.Max, value_buf, value_buf_end, NULL, ImVec2(0.5f, 0.5f));
     if (is_mixed)
         PopStyleColor();
 
@@ -3460,7 +3465,17 @@ bool ImGui::SliderScalar(const char* label, ImGuiDataType data_type, void* p_dat
         LogSetNextTextDecoration("{", "}");
     if (is_mixed)
         PushStyleColor(ImGuiCol_Text, g.Style.Colors[ImGuiCol_TextMixedValue]);
-    RenderTextClipped(frame_bb.Min, frame_bb.Max, value_buf, value_buf_end, NULL, ImVec2(0.5f, 0.5f));
+    // When a color marker occupies the left edge, center the value in the remaining dark area so
+    // the marker can never sit under the digits.
+    ImRect text_bb = frame_bb;
+    if (color_marker != 0 && style.ColorMarkerSize > 0.0f)
+        text_bb.Min.x = ImMin(text_bb.Min.x + style.ColorMarkerSize, text_bb.Max.x);
+    // The grab handle can sit directly under the centered value (typically at 50%). Draw a dark
+    // offset copy first so the value stays legible over the accent-colored handle.
+    PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 0.0f, 0.0f, 0.72f));
+    RenderTextClipped(text_bb.Min + ImVec2(1.0f, 1.0f), text_bb.Max + ImVec2(1.0f, 1.0f), value_buf, value_buf_end, NULL, ImVec2(0.5f, 0.5f));
+    PopStyleColor();
+    RenderTextClipped(text_bb.Min, text_bb.Max, value_buf, value_buf_end, NULL, ImVec2(0.5f, 0.5f));
     if (is_mixed)
         PopStyleColor();
 
@@ -10847,6 +10862,30 @@ void    ImGui::TabItemSpacing(const char* str_id, ImGuiTabItemFlags flags, float
     TabItemEx(tab_bar, str_id, NULL, flags | ImGuiTabItemFlags_Button | ImGuiTabItemFlags_NoReorder | ImGuiTabItemFlags_Invisible, NULL);
 }
 
+// Draw a compact tab-sized drag ghost while a tab is being moved out of its tab bar. Keeping the
+// source window still and showing only this card gives a clearer tab-drag affordance than ImGui's
+// default whole-window undock preview.
+static void RenderTabDragGhost(ImGuiWindow* window)
+{
+    const char* name = window->Name;
+    const char* name_end = ImGui::FindRenderedTextEnd(name);
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 5.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 3.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 0.0f));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImGui::GetStyleColorVec4(ImGuiCol_TabSelected));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImGui::GetStyleColorVec4(ImGuiCol_Border));
+
+    ImGui::BeginTooltip();
+    ImGui::TextUnformatted(name, name_end);
+    ImGui::SameLine();
+    ImGui::TextUnformatted("x");
+    ImGui::EndTooltip();
+
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(3);
+}
+
 bool    ImGui::TabItemEx(ImGuiTabBar* tab_bar, const char* label, bool* p_open, ImGuiTabItemFlags flags, ImGuiWindow* docked_window)
 {
     // Layout whole tab bar if not already done
@@ -11007,9 +11046,13 @@ bool    ImGui::TabItemEx(ImGuiTabBar* tab_bar, const char* label, bool* p_open, 
     if (held && docked_window && g.ActiveId == id && g.ActiveIdIsJustActivated)
         g.ActiveIdWindow = docked_window;
 
-    // Drag and drop a single floating window node moves it
+    // Drag and drop a single floating window node moves it. A node with a reserved title bar has its own
+    // window move handle, so keep the tab as a real draggable card even when it is alone.
     ImGuiDockNode* node = docked_window ? docked_window->DockNode : NULL;
-    const bool single_floating_window_node = node && node->IsFloatingNode() && (node->Windows.Size == 1);
+    ImGuiDockNode* root_node = node ? DockNodeGetRootNode(node) : NULL;
+    const bool has_title_bar = root_node != NULL && (root_node->LocalFlags & ImGuiDockNodeFlags_ReserveTitleBar) != 0;
+    const bool custom_tab_drag_active = g.DragDropActive && g.DragDropPayload.SourceId == id;
+    const bool single_floating_window_node = node && node->IsFloatingNode() && (node->Windows.Size == 1) && !has_title_bar;
     if (held && single_floating_window_node && IsMouseDragging(0, 0.0f))
     {
         // Move
@@ -11058,16 +11101,35 @@ bool    ImGui::TabItemEx(ImGuiTabBar* tab_bar, const char* label, bool* p_open, 
                         undocking_tab = true;
             }
 
-            if (undocking_tab)
+            if (undocking_tab || custom_tab_drag_active)
             {
-                // Undock
-                // FIXME: refactor to share more code with e.g. StartMouseMovingWindow
-                DockContextQueueUndockWindow(&g, docked_window);
-                g.MovingWindow = docked_window;
-                SetActiveID(g.MovingWindow->MoveId, g.MovingWindow);
-                g.ActiveIdClickOffset -= g.MovingWindow->Pos - bb.Min;
-                g.ActiveIdNoClearOnFocusLoss = true;
-                SetActiveIdUsingAllKeyboardKeys();
+                if (has_title_bar)
+                {
+                    // Keep the source window in place; move only a tab card and create a normal
+                    // dock payload for the panel. The source node closes by itself once its last
+                    // tab has been docked into another tab bar.
+                    SetActiveIdUsingAllKeyboardKeys();
+                    ImGuiDragDropFlags drag_drop_flags = ImGuiDragDropFlags_SourceNoPreviewTooltip | ImGuiDragDropFlags_SourceNoHoldToOpenOthers |
+                                                         ImGuiDragDropFlags_PayloadAutoExpire | ImGuiDragDropFlags_PayloadNoCrossContext |
+                                                         ImGuiDragDropFlags_PayloadNoCrossProcess;
+                    if (BeginDragDropSource(drag_drop_flags))
+                    {
+                        SetDragDropPayload(IMGUI_PAYLOAD_TYPE_WINDOW, &docked_window, sizeof(docked_window));
+                        RenderTabDragGhost(docked_window);
+                        EndDragDropSource();
+                    }
+                }
+                else if (undocking_tab)
+                {
+                    // Undock
+                    // FIXME: refactor to share more code with e.g. StartMouseMovingWindow
+                    DockContextQueueUndockWindow(&g, docked_window);
+                    g.MovingWindow = docked_window;
+                    SetActiveID(g.MovingWindow->MoveId, g.MovingWindow);
+                    g.ActiveIdClickOffset -= g.MovingWindow->Pos - bb.Min;
+                    g.ActiveIdNoClearOnFocusLoss = true;
+                    SetActiveIdUsingAllKeyboardKeys();
+                }
             }
         }
     }

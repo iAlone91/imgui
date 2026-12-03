@@ -1658,6 +1658,7 @@ ImGuiStyle::ImGuiStyle()
     DisplaySafeAreaPadding      = ImVec2(3,3);      // If you cannot see the edge of your screen (e.g. on a TV) increase the safe area padding. Covers popups/tooltips as well regular windows.
     DockingNodeHasCloseButton   = true;             // Docking nodes have their own CloseButton() to close all docked windows.
     DockingSeparatorSize        = 2.0f;             // Thickness of resizing border between docked windows
+    DockNodeTitleBarHeight      = 28.0f;            // Height of the title bar row reserved above a floating dock node's tab bar.
     MouseCursorScale            = 1.0f;             // Scale software rendered mouse cursor (when io.MouseDrawCursor is enabled). May be removed later.
 
     // Symbols
@@ -1744,6 +1745,7 @@ void ImGuiStyle::ScaleAllSizes(float scale_factor)
     SeparatorTextBorderSize = ImTrunc(SeparatorTextBorderSize * scale_factor);
     SeparatorTextPadding = ImTrunc(SeparatorTextPadding * scale_factor);
     DockingSeparatorSize = ImTrunc(DockingSeparatorSize * scale_factor);
+    DockNodeTitleBarHeight = ImTrunc(DockNodeTitleBarHeight * scale_factor);
     DisplayWindowPadding = ImTrunc(DisplayWindowPadding * scale_factor);
     DisplaySafeAreaPadding = ImTrunc(DisplaySafeAreaPadding * scale_factor);
     MouseCursorScale = ImTrunc(MouseCursorScale * scale_factor);
@@ -19769,7 +19771,9 @@ static void ImGui::DockNodeUpdate(ImGuiDockNode* node)
     // Update position/size, process and draw resizing splitters
     if (node->IsRootNode() && host_window)
     {
-        DockNodeTreeUpdatePosSize(node, host_window->Pos, host_window->Size);
+        const float title_bar_height = (node->LocalFlags & ImGuiDockNodeFlags_ReserveTitleBar) ? ImMax(0.0f, g.Style.DockNodeTitleBarHeight) : 0.0f;
+        const float top_inset = ImClamp(title_bar_height, 0.0f, host_window->Size.y - 1.0f);
+        DockNodeTreeUpdatePosSize(node, host_window->Pos + ImVec2(0.0f, top_inset), host_window->Size - ImVec2(0.0f, top_inset));
         PushStyleColor(ImGuiCol_Separator, g.Style.Colors[ImGuiCol_Border]);
         PushStyleColor(ImGuiCol_SeparatorActive, g.Style.Colors[ImGuiCol_ResizeGripActive]);
         PushStyleColor(ImGuiCol_SeparatorHovered, g.Style.Colors[ImGuiCol_ResizeGripHovered]);
@@ -21834,7 +21838,11 @@ void ImGui::BeginDockableDragDropSource(ImGuiWindow* window)
     g.LastItemData.ID = window->MoveId;
     window = window->RootWindowDockTree;
     IM_ASSERT((window->Flags & ImGuiWindowFlags_NoDocking) == 0);
-    bool is_drag_docking = (g.IO.ConfigDockingWithShift) || ImRect(0, 0, window->SizeFull.x, GetFrameHeight()).Contains(g.ActiveIdClickOffset); // FIXME-DOCKING: Need to make this stateful and explicit
+    ImGuiDockNode* dock_node = window->DockNodeAsHost;
+    const float title_bar_height = (dock_node != NULL && (dock_node->LocalFlags & ImGuiDockNodeFlags_ReserveTitleBar)) ? ImMax(0.0f, g.Style.DockNodeTitleBarHeight) : 0.0f;
+    // A node with a reserved title bar places a row above the tab bar, so dragging either row
+    // must still start a dockable window payload.
+    bool is_drag_docking = (g.IO.ConfigDockingWithShift) || ImRect(0, 0, window->SizeFull.x, GetFrameHeight() + title_bar_height).Contains(g.ActiveIdClickOffset); // FIXME-DOCKING: Need to make this stateful and explicit
     ImGuiDragDropFlags drag_drop_flags = ImGuiDragDropFlags_SourceNoPreviewTooltip | ImGuiDragDropFlags_SourceNoHoldToOpenOthers | ImGuiDragDropFlags_PayloadAutoExpire | ImGuiDragDropFlags_PayloadNoCrossContext | ImGuiDragDropFlags_PayloadNoCrossProcess;
     if (is_drag_docking && BeginDragDropSource(drag_drop_flags))
     {
@@ -21889,6 +21897,16 @@ void ImGui::BeginDockableDragDropTarget(ImGuiWindow* window)
                 node = window->DockNode;
             else
                 dock_into_floating_window = true; // Dock into a regular window
+        }
+
+        // Dropping a tab back into the node it already belongs to would add the same window
+        // twice; DockNodeAddWindow() asserts on the duplicate node ID. Treat that drop as a
+        // cancelled tab drag instead of creating a duplicate tab.
+        ImGuiDockNode* payload_node = payload_window->DockNode ? payload_window->DockNode : payload_window->DockNodeAsHost;
+        if (!dock_into_floating_window && node != NULL && payload_node == node)
+        {
+            EndDragDropTarget();
+            return;
         }
 
         const ImRect explicit_target_rect = (node && node->TabBar && !node->IsHiddenTabBar() && !node->IsNoTabBar()) ? node->TabBar->BarRect : ImRect(window->Pos, window->Pos + ImVec2(window->Size.x, GetFrameHeight()));
